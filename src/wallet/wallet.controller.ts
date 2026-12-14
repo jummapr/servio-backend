@@ -31,8 +31,13 @@ import { WalletWithdrawalsService } from './wallet-withdrawals.service';
 /**
  * Customer wallet: balance, ledger, top-ups and source refunds.
  *
- * The summary is role-aware so the worker app keeps its existing
+ * The summary defaults to role-aware so the worker app keeps its existing
  * `GET /api/v1/wallet` contract (`balancePaisa`, `lockedPaisa`, `ledger`).
+ * Apps may pin `?ownerType=customer|worker` explicitly: one account can be
+ * both customer and worker (its role flips to `worker` at registration),
+ * and top-ups / booking credits always land in the *customer* wallet — a
+ * role-guessed read in the customer app then returned the empty worker
+ * wallet and showed ₹0 after a successful top-up.
  */
 @Controller('api/v1/wallet')
 @UseGuards(AuthGuard)
@@ -63,8 +68,14 @@ export class WalletController {
     status: 200,
     description: 'Wallet + ledger',
   })
-  async summary(@CurrentUser() user: SessionUser) {
-    const summary = await this.wallets.walletForRole(user.id, user.role);
+  async summary(
+    @CurrentUser() user: SessionUser,
+    @Query('ownerType') ownerType?: string,
+  ) {
+    const summary =
+      ownerType === 'customer' || ownerType === 'worker'
+        ? await this.wallets.walletForOwnerType(user.id, ownerType)
+        : await this.wallets.walletForRole(user.id, user.role);
     return {
       ...summary,
       limits: {
@@ -89,8 +100,14 @@ export class WalletController {
     @CurrentUser() user: SessionUser,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('ownerType') requestedOwnerType?: string,
   ) {
-    const ownerType = user.role === 'worker' ? 'worker' : 'customer';
+    const ownerType =
+      requestedOwnerType === 'customer' || requestedOwnerType === 'worker'
+        ? requestedOwnerType
+        : user.role === 'worker'
+          ? 'worker'
+          : 'customer';
     return this.wallets.historyPage(
       user.id,
       ownerType,

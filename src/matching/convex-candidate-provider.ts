@@ -9,6 +9,7 @@ import type {
   CandidateProvider,
 } from './candidate-provider.interface';
 import { HaversineCandidateProvider } from './haversine-candidate-provider';
+import { rankCandidates } from './geo';
 
 interface ConvexCandidate {
   workerId: string;
@@ -22,9 +23,11 @@ interface ConvexCandidate {
  *
  * The Convex `workerLocations` projection is updated the moment presence is
  * committed, so the matching sweep does not need to join skills/workers/
- * locations in PostgreSQL. If Convex is disabled, returns `null`, or errors,
- * this delegates to the haversine provider: matching must keep working during a
- * live-layer outage, because accepting/booking is still authoritative in PG.
+ * locations in PostgreSQL. The projection is a cache, though — it can lag a
+ * just-changed skill or presence row — so its candidates are always unioned
+ * with the PostgreSQL query (which is authoritative for accepting/booking).
+ * If Convex is disabled, returns `null`, or errors, the PostgreSQL result is
+ * used on its own: matching must keep working during a live-layer outage.
  */
 @Injectable()
 export class ConvexCandidateProvider implements CandidateProvider {
@@ -57,12 +60,31 @@ export class ConvexCandidateProvider implements CandidateProvider {
         },
       );
       if (rows) {
-        return rows.map((row) => ({
-          workerId: row.workerId,
-          workerUserId: row.workerUserId,
-          ratingAvg: row.ratingAvg,
-          distanceM: row.distanceM,
-        }));
+        // Union with PostgreSQL instead of trusting the projection alone.
+        // The Convex mirror can lag reality (a skill just turned on, a
+        // presence row not yet synced, a backfill gap): an empty answer
+        // here used to mean "no worker exists" even while a matching
+        // worker was online in PostgreSQL, and the request silently
+        // expired with nobody notified. PostgreSQL is the source of
+        // truth, so always merge it in and de-duplicate by worker.
+        const merged = new Map(
+          rows.map((row) => [
+            row.workerId,
+            {
+              workerId: row.workerId,
+              workerUserId: row.workerUserId,
+              ratingAvg: row.ratingAvg,
+              distanceM: row.distanceM,
+            },
+          ]),
+        );
+        const fromPostgres = await this.fallback.findCandidates(input);
+        for (const candidate of fromPostgres) {
+          if (!merged.has(candidate.workerId)) {
+            merged.set(candidate.workerId, candidate);
+          }
+        }
+        return rankCandidates([...merged.values()], input.limit);
       }
       this.logger.warn(
         'Convex matching unavailable — using the PostgreSQL candidate query',

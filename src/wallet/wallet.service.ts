@@ -85,6 +85,18 @@ export class WalletService {
     return this.customerWallet(userId);
   }
 
+  /**
+   * The wallet for an explicit owner type. Apps that know which side they
+   * are (customer app vs worker app) pin this instead of trusting the
+   * account's single role — an account registered as a worker keeps its
+   * customer wallet for top-ups and booking credits.
+   */
+  async walletForOwnerType(userId: string, ownerType: 'customer' | 'worker') {
+    return ownerType === 'worker'
+      ? this.workerWallet(userId)
+      : this.customerWallet(userId);
+  }
+
   private async summary(
     wallet: Awaited<ReturnType<LedgerService['getWalletForUser']>>,
     ownerType: 'worker' | 'customer',

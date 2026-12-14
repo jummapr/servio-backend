@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, count, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { BookingsService } from '../bookings/bookings.service';
@@ -67,6 +67,8 @@ export const REQUEST_STATUSES = [
  */
 @Injectable()
 export class RequestsService {
+  private readonly logger = new Logger(RequestsService.name);
+
   constructor(
     private readonly drizzle: DrizzleService,
     private readonly catalog: CatalogService,
@@ -192,13 +194,19 @@ export class RequestsService {
       await this.offerDirect(row.id, dto.workerId);
     } else {
       // Broker-and-forget: the customer's 201 must not wait on candidate math.
+      // Failures are logged (the sweeper's radius-expansion re-broadcast is
+      // the retry path) instead of surfacing as an unhandled rejection.
       void this.broadcastToCandidates(
         row.id,
         row.serviceId,
         row.lat,
         row.lng,
         row.radiusKm,
-      );
+      ).catch((err) => {
+        this.logger.error(
+          `initial broadcast failed for request ${row.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
     }
 
     return this.get(row.id, userId);
