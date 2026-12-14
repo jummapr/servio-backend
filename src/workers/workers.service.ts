@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { DrizzleService } from '../db/drizzle.service';
@@ -151,6 +151,8 @@ export type HeartbeatBody = z.infer<typeof heartbeatSchema>;
  */
 @Injectable()
 export class WorkersService {
+  private readonly logger = new Logger(WorkersService.name);
+
   constructor(
     private readonly drizzle: DrizzleService,
     private readonly crypto: CryptoService,
@@ -182,12 +184,15 @@ export class WorkersService {
       return !row || !row.isActive;
     });
     if (invalid.length > 0) {
-      throw new ValidationError('Unknown service', [
-        {
-          field: 'skillServiceIds',
-          message: `service does not exist or is inactive: ${invalid.join(', ')}`,
-        },
-      ]);
+      throw new ValidationError(
+        'One or more selected services are no longer available. Please refresh and try again.',
+        [
+          {
+            field: 'skillServiceIds',
+            message: `service does not exist or is inactive: ${invalid.join(', ')}`,
+          },
+        ],
+      );
     }
 
     return this.db().transaction(async (tx) => {
@@ -224,6 +229,19 @@ export class WorkersService {
           and(
             eq(user.id, userId),
             sql`coalesce(${user.role}, 'customer') <> 'admin'`,
+          ),
+        );
+      // Phone-signup accounts carry their number as the auth `name`
+      // ("+91…"). Replace that placeholder with the registered pro name so
+      // the account name and `workers.full_name` start out identical —
+      // otherwise the two drift apart the first time either side is edited.
+      await tx
+        .update(user)
+        .set({ name: dto.fullName })
+        .where(
+          and(
+            eq(user.id, userId),
+            sql`coalesce(${user.name}, '') like '+%'`,
           ),
         );
       return { worker };
@@ -283,12 +301,15 @@ export class WorkersService {
       return !row || !row.isActive;
     });
     if (invalid.length > 0) {
-      throw new ValidationError('Unknown service', [
-        {
-          field: 'serviceIds',
-          message: `service does not exist or is inactive: ${invalid.join(', ')}`,
-        },
-      ]);
+      throw new ValidationError(
+        'One or more selected services are no longer available. Please refresh and try again.',
+        [
+          {
+            field: 'serviceIds',
+            message: `service does not exist or is inactive: ${invalid.join(', ')}`,
+          },
+        ],
+      );
     }
 
     await this.db().transaction(async (tx) => {
@@ -376,19 +397,41 @@ export class WorkersService {
       location,
       skills,
       documents: kyc,
-      bank: bank
-        ? {
-            id: bank.id,
-            accountHolder: bank.accountHolder,
-            bankName: bank.bankName,
-            accountNumberMasked: this.crypto.maskAccountNumber(
-              this.crypto.decrypt(bank.accountNumberEnc),
-            ),
-            ifsc: bank.ifsc,
-            isVerified: bank.isVerified,
-          }
-        : null,
+      bank: bank ? this.toBankView(bank) : null,
       dues: { duesPaisa: due?.duesPaisa ?? 0 },
+    };
+  }
+
+  /**
+   * Project a stored payout bank for the dashboard.
+   *
+   * The account number is PII encrypted at rest with `ENCRYPTION_KEY`. A row
+   * encrypted under a *different* key — e.g. written by a dev server before
+   * `ENCRYPTION_KEY` existed, into the same database production later reads —
+   * makes `decrypt` throw ("Unsupported state or unable to authenticate data").
+   * Letting that escape 500s `GET /worker/me`, which takes the whole worker app
+   * down. Degrade to a mask-only view instead: the bank's identity still shows,
+   * and the worker re-saving the account re-encrypts it under the current key.
+   */
+  private toBankView(bank: typeof payoutBanks.$inferSelect) {
+    let accountNumberMasked = '••••';
+    try {
+      accountNumberMasked = this.crypto.maskAccountNumber(
+        this.crypto.decrypt(bank.accountNumberEnc),
+      );
+    } catch {
+      this.logger.warn(
+        `payout bank ${bank.id} could not be decrypted with the current ENCRYPTION_KEY; ` +
+          'showing a masked placeholder until the account is saved again',
+      );
+    }
+    return {
+      id: bank.id,
+      accountHolder: bank.accountHolder,
+      bankName: bank.bankName,
+      accountNumberMasked,
+      ifsc: bank.ifsc,
+      isVerified: bank.isVerified,
     };
   }
 
@@ -668,6 +711,23 @@ export class WorkersService {
       .then((rows) => rows[0]);
     if (!worker)
       throw new NotFoundError('Worker profile not found — register first');
+
+    // Self-heal the account role. `/wallet` is role-aware, so a worker whose
+    // `user.role` is still `customer` (rows created before registration
+    // promoted it, or by tooling) would read the customer wallet — showing a
+    // customer's top-up balance in the worker app. Registration promotes new
+    // accounts; this corrects any that slipped through, and is a no-op once
+    // the role is right.
+    await this.db()
+      .update(user)
+      .set({ role: 'worker' })
+      .where(
+        and(
+          eq(user.id, userId),
+          sql`coalesce(${user.role}, 'customer') not in ('worker', 'admin')`,
+        ),
+      );
+
     return worker;
   }
 }

@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { Injectable } from '@nestjs/common';
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, isNull, notInArray } from 'drizzle-orm';
 import { DrizzleService } from '../db/drizzle.service';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type * as schema from '../db/index';
@@ -38,6 +38,56 @@ const PUSH_TYPES = new Set([
   'request_expired',
   'quote_expired',
 ]);
+
+/**
+ * Which app a notification type belongs to.
+ *
+ * One account can act as both customer and worker (registering as a worker
+ * does not create a second user), so every row is shared by both apps unless
+ * the read is scoped. Types minted only for the customer side (their wallet
+ * top-up, booking-advance lifecycle, payment confirmation, quote/worker
+ * echoes) must never surface in the worker inbox, and vice versa — a customer
+ * topping up their wallet must not land a notification (or an unread badge,
+ * or a "mark all read" side effect) in the worker app for the same account.
+ * Types not listed here are bilateral job events both sides receive.
+ * Mirrored in `convex/notifications.ts` for the live feed.
+ */
+export type NotificationAudience = 'worker' | 'customer';
+
+const CUSTOMER_ONLY_TYPES = [
+  'wallet_topup',
+  'wallet_refund',
+  'wallet_refund_failed',
+  'booking_fee_paid',
+  'booking_fee_credited',
+  'booking_fee_released',
+  'booking_fee_forfeited',
+  'booking_excess_refund',
+  'payment_success',
+  'quote_submitted',
+  'worker_accepted',
+  'job_started',
+  'job_completion_otp',
+] as const;
+
+const WORKER_ONLY_TYPES = [
+  'request_new',
+  'request_accepted',
+  'payment_received',
+  'commission_dues',
+  'dues_cleared',
+  'payout_requested',
+  'payout_approved',
+  'payout_processed',
+  'quote_rejected',
+] as const;
+
+/** Types the given audience must never see (the opposite side's types). */
+function excludedTypesFor(audience?: NotificationAudience): string[] | null {
+  if (audience === 'worker') return [...CUSTOMER_ONLY_TYPES];
+  if (audience === 'customer') return [...WORKER_ONLY_TYPES];
+  return null;
+}
 
 /** SMS-fallback critical types (worker offline fallback, docs/01 §4.4). */
 const SMS_TYPES = new Set([
@@ -148,30 +198,43 @@ export class NotificationsService {
     }
   }
 
-  async list(userId: string, limit = 50) {
+  async list(userId: string, limit = 50, audience?: NotificationAudience) {
+    const excluded = excludedTypesFor(audience);
+    const conds = [eq(notifications.userId, userId)];
+    if (excluded) conds.push(notInArray(notifications.type, excluded));
     return this.db()
       .select()
       .from(notifications)
-      .where(eq(notifications.userId, userId))
+      .where(and(...conds))
       .orderBy(desc(notifications.createdAt))
       .limit(Math.min(Math.max(limit, 1), 100));
   }
 
-  async unreadCount(userId: string) {
+  async unreadCount(userId: string, audience?: NotificationAudience) {
+    const excluded = excludedTypesFor(audience);
+    const conds = [
+      eq(notifications.userId, userId),
+      isNull(notifications.readAt),
+    ];
+    if (excluded) conds.push(notInArray(notifications.type, excluded));
     const rows = await this.db()
       .select({ id: notifications.id })
       .from(notifications)
-      .where(
-        and(eq(notifications.userId, userId), isNull(notifications.readAt)),
-      )
+      .where(and(...conds))
       .limit(1000);
     return rows.length;
   }
 
-  /** Marks notifications read (all for this user, or just one by id). */
-  async markRead(userId: string, id?: string) {
+  /**
+   * Marks notifications read (all for this user/audience, or just one by id).
+   * Audience-scoped so "mark all read" in one app cannot silently clear the
+   * other app's unread rows for a shared account.
+   */
+  async markRead(userId: string, id?: string, audience?: NotificationAudience) {
     const conds = [eq(notifications.userId, userId)];
     if (id) conds.push(eq(notifications.id, id));
+    const excluded = excludedTypesFor(audience);
+    if (excluded) conds.push(notInArray(notifications.type, excluded));
     const rows = await this.db()
       .update(notifications)
       .set({ readAt: new Date() })

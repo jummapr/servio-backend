@@ -18,7 +18,10 @@ import {
 } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { fromNodeHeaders } from 'better-auth/node';
+import { eq } from 'drizzle-orm';
 import { BETTER_AUTH } from '../auth/token';
+import { DrizzleService } from '../db/drizzle.service';
+import { workers } from '../db/index';
 import { AuthGuard } from '../auth/guards/auth.guard';
 import { CurrentUser } from '../auth/guards/current-user.decorator';
 import type { SessionUser } from '../auth/guards/request';
@@ -49,7 +52,10 @@ type Auth = typeof auth;
   },
 })
 export class UsersController {
-  constructor(@Inject(BETTER_AUTH) private readonly auth: Auth) {}
+  constructor(
+    @Inject(BETTER_AUTH) private readonly auth: Auth,
+    private readonly drizzle: DrizzleService,
+  ) {}
 
   @Get('me')
   @ApiOperation({
@@ -119,7 +125,11 @@ export class UsersController {
     status: 400,
     description: 'Invalid field value or nothing editable provided',
   })
-  async updateMe(@Req() req: Request, @Body() body: Record<string, unknown>) {
+  async updateMe(
+    @Req() req: Request,
+    @CurrentUser() user: SessionUser,
+    @Body() body: Record<string, unknown>,
+  ) {
     // Allow-list the editable profile fields — never accept arbitrary keys,
     // and only forward values of the right type (Better Auth validates too,
     // but a clear 400 here beats a generic one).
@@ -152,6 +162,20 @@ export class UsersController {
       body: editable,
       headers: fromNodeHeaders(req.headers),
     });
+
+    // Keep the worker profile in step. The worker app's Profile tab, avatar
+    // initials and customer-facing pro name all read `workers.full_name`,
+    // while this endpoint only ever wrote the auth user's `name` — so a name
+    // changed in Personal details saved successfully yet never showed up
+    // anywhere the worker actually looks. Sync it whenever the name moves
+    // (a no-op for pure customers, who have no worker row).
+    if (typeof editable.name === 'string') {
+      await this.drizzle
+        .get()
+        .update(workers)
+        .set({ fullName: editable.name, updatedAt: new Date() })
+        .where(eq(workers.userId, user.id));
+    }
 
     // Re-fetch the session for the authoritative, updated user object.
     const session = await this.auth.api.getSession({

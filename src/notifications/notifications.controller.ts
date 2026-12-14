@@ -19,7 +19,19 @@ import {
 import { AuthGuard } from '../auth/guards/auth.guard';
 import { CurrentUser } from '../auth/guards/current-user.decorator';
 import type { SessionUser } from '../auth/guards/request';
-import { NotificationsService } from './notifications.service';
+import {
+  NotificationsService,
+  type NotificationAudience,
+} from './notifications.service';
+
+/**
+ * `?audience=worker|customer` — which app is reading. Scopes list, unread
+ * count and mark-read to that side's types (see NotificationsService);
+ * anything else (or omitted) keeps the legacy unscoped behaviour.
+ */
+function parseAudience(value?: string): NotificationAudience | undefined {
+  return value === 'worker' || value === 'customer' ? value : undefined;
+}
 
 /**
  * RT02 — the user's in-app notifications (history + unread + read-state).
@@ -74,11 +86,16 @@ export class NotificationsController {
       },
     },
   })
-  list(@CurrentUser() user: SessionUser, @Query('limit') limit?: string) {
+  list(
+    @CurrentUser() user: SessionUser,
+    @Query('limit') limit?: string,
+    @Query('audience') audience?: string,
+  ) {
     const parsed = limit ? Number(limit) : 50;
     return this.notifications.list(
       user.id,
       Number.isFinite(parsed) ? parsed : 50,
+      parseAudience(audience),
     );
   }
 
@@ -93,8 +110,16 @@ export class NotificationsController {
       example: { unread: 3 },
     },
   })
-  async unreadCount(@CurrentUser() user: SessionUser) {
-    return { unread: await this.notifications.unreadCount(user.id) };
+  async unreadCount(
+    @CurrentUser() user: SessionUser,
+    @Query('audience') audience?: string,
+  ) {
+    return {
+      unread: await this.notifications.unreadCount(
+        user.id,
+        parseAudience(audience),
+      ),
+    };
   }
 
   @Patch('read')
@@ -107,8 +132,11 @@ export class NotificationsController {
       properties: { read: { type: 'integer', description: 'Number marked' } },
     },
   })
-  markAllRead(@CurrentUser() user: SessionUser) {
-    return this.notifications.markRead(user.id);
+  markAllRead(
+    @CurrentUser() user: SessionUser,
+    @Query('audience') audience?: string,
+  ) {
+    return this.notifications.markRead(user.id, undefined, parseAudience(audience));
   }
 
   @Patch('read/:id')
@@ -122,7 +150,8 @@ export class NotificationsController {
   markOneRead(
     @CurrentUser() user: SessionUser,
     @Param('id', ParseUUIDPipe) id: string,
+    @Query('audience') audience?: string,
   ) {
-    return this.notifications.markRead(user.id, id);
+    return this.notifications.markRead(user.id, id, parseAudience(audience));
   }
 }
