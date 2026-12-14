@@ -1,0 +1,355 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "SERVIO — Better Auth endpoints",
+    "description": "Better Auth is mounted on plain Express at `/api/auth/*` (outside Nest's controller metadata), so these operations are hand-written and merged into the main Swagger document at boot (`appendBetterAuthOperations` in `src/main.ts`). All fields, validation errors and the auth/session/rate-limit semantics below come straight from `src/auth/auth.ts`.\n\n**How to exercise the flows from the Swagger UI**\n\n1. **Phone OTP (customers + workers)** — `POST /api/auth/phone-number/send-otp` with `{ phoneNumber: \"+919876543210\" }`. In development the code is printed to the server log (`[dev-otp] +91…: 123456`); with `MSG91_AUTH_KEY` set it is delivered by SMS. Then `POST /api/auth/phone-number/verify` with `{ phoneNumber, code }`. The response sets a session cookie (web) and returns the session — copy `session.token` and paste it into **Authorize → Bearer token** to call the `/api/v1/*` app endpoints.\n\n2. **Admin email+password** — `POST /api/auth/sign-up/email` then `POST /api/auth/sign-in/email` (both accept `{ email, password }`). Email sign-up always creates a `role=customer` account (the role is server-managed, so it cannot be used to escalate to admin). Admins are provisioned by setting `role=admin` server-side; they then enroll TOTP via the two-factor plugin endpoints.\n\n3. **2FA (admin)** — enable TOTP with `POST /api/auth/two-factor/enable`, verify with `POST /api/auth/two-factor/verify`, and if enabled, sign-in returns a `twoFactorRedirect` until the TOTP code is verified.\n\n4. **Rate limits** — DB-backed; `/phone-number/send-otp` is limited to 5 sends / 10 min and `/phone-number/verify` to 10 attempts / 10 min, after which you get HTTP 429. See `src/auth/auth.ts` for the exact config.\n\nSee `docs/05-api-design.md` §2 for the full auth contract.",
+    "version": "1.0.0"
+  },
+  "tags": [
+    {
+      "name": "Better Auth",
+      "description": "Authentication endpoints mounted at `/api/auth/*` by Better Auth (phone OTP for mobile apps, email/password + TOTP 2FA for admin, sessions + bearer for all clients)."
+    }
+  ],
+  "paths": {
+    "/api/auth/phone-number/send-otp": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Send a phone OTP (login / signup for customers & workers)",
+        "description": "Requests a 6-digit OTP for the given phone number. In development the code is written to the server log (`[dev-otp] …`); in production it is delivered via MSG91/Twilio (`MSG91_AUTH_KEY` / `TWILIO_*` env). Rate-limited: 5 sends per 10 minutes per phone.",
+        "operationId": "betterAuthPhoneSendOtp",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["phoneNumber"],
+                "properties": {
+                  "phoneNumber": {
+                    "type": "string",
+                    "description": "E.164 phone number, e.g. +919876543210"
+                  },
+                  "callbackURL": {
+                    "type": "string",
+                    "description": "Optional URL to redirect after verification (web flows)."
+                  }
+                }
+              },
+              "example": { "phoneNumber": "+919876543210" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OTP sent (in dev, see the server log for the code)",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object", "properties": { "status": { "type": "boolean", "example": true } } }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "429": {
+            "description": "Too many OTP sends — 5 per 10 minutes (SERVIO code RATE_LIMITED)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorBody" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/phone-number/verify": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Verify a phone OTP — creates the session (and auto-signs-up a customer)",
+        "description": "Verifies the OTP for the phone number and creates a session. On first verify the user is auto-created with `role=customer`, `status=active`, a temp email (`temp-<phone>@servio.in`) and the phone as name (see `signUpOnVerification` in `src/auth/auth.ts`). The response sets the session cookie for web clients and returns the session body — copy `session.token` and use it as the Bearer token for the `/api/v1/*` endpoints. Rate-limited: 10 verify attempts per 10 minutes.",
+        "operationId": "betterAuthPhoneVerify",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["phoneNumber", "code"],
+                "properties": {
+                  "phoneNumber": { "type": "string", "description": "E.164 phone number, e.g. +919876543210" },
+                  "code": { "type": "string", "description": "The 6-digit OTP from the log/SMS", "example": "123456" }
+                }
+              },
+              "example": { "phoneNumber": "+919876543210", "code": "123456" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified — session created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SessionResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": {
+            "description": "Wrong OTP",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ErrorBody" } }
+            }
+          },
+          "429": { "description": "Too many verify attempts (10 / 10 min)" }
+        }
+      }
+    },
+    "/api/auth/sign-up/email": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Sign up with email + password (admin staging / web)",
+        "description": "Creates a new user with `role=customer` by default — the role is server-managed (`input: false` in `src/auth/auth.ts`), so email sign-up can never be used to gain an admin role. Admins are provisioned separately (set role=admin server-side) and must enroll TOTP 2FA. Password 8–128 chars.",
+        "operationId": "betterAuthEmailSignUp",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password", "name"],
+                "properties": {
+                  "email": { "type": "string", "format": "email" },
+                  "password": { "type": "string", "minLength": 8, "maxLength": 128, "format": "password" },
+                  "name": { "type": "string", "description": "Display name" }
+                }
+              },
+              "example": { "email": "admin@servio.in", "password": "S3rvioAdmin!", "name": "Ops Admin" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "User created + session",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "409": { "description": "Email already registered" }
+        }
+      }
+    },
+    "/api/auth/sign-in/email": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Sign in with email + password (admin / web)",
+        "description": "Signs in a user with email+password. If the user has a pending 2FA (TOTP enrolled), the response includes `twoFactor: true` — finish the sign-in with `POST /api/auth/two-factor/verify`. Sets the session cookie for web clients.",
+        "operationId": "betterAuthEmailSignIn",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password"],
+                "properties": {
+                  "email": { "type": "string", "format": "email" },
+                  "password": { "type": "string", "format": "password" }
+                }
+              },
+              "example": { "email": "admin@servio.in", "password": "S3rvivoAdmin!" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in (or 2FA challenge required)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "description": "Invalid credentials" }
+        }
+      }
+    },
+    "/api/auth/get-session": {
+      "get": {
+        "tags": ["Better Auth"],
+        "summary": "Get the current session (web: cookie; mobile: Bearer token)",
+        "description": "Returns the session + user for the current cookie (web/admin) or `Authorization: Bearer <token>` (mobile). This is exactly what `AuthGuard` calls on every guarded `/api/v1/*` request.",
+        "operationId": "betterAuthGetSession",
+        "security": [{ "Bearer": [] }],
+        "responses": {
+          "200": {
+            "description": "Current session and user (null when not authenticated)",
+            "content": { "application/json": { "schema": { "type": "object", "properties": { "session": { "$ref": "#/components/schemas/Session" }, "user": { "$ref": "#/components/schemas/User" } } } } }
+          }
+        }
+      }
+    },
+    "/api/auth/sign-out": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Sign out (deletes the current session)",
+        "description": "Deletes the session; the audit log records the `session.delete` event via the database hook.",
+        "operationId": "betterAuthSignOut",
+        "security": [{ "Bearer": [] }],
+        "responses": {
+          "200": { "description": "Signed out" },
+          "401": { "description": "No active session" }
+        }
+      }
+    },
+    "/api/auth/two-factor/enable": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Enable TOTP two-factor (admin)",
+        "description": "Starts TOTP enrollment: returns a `totpURI` (provision the authenticator app) and a backup code list. The user then calls `/api/auth/two-factor/verify` with a code from the authenticator to confirm enrollment.",
+        "operationId": "betterAuthTwoFactorEnable",
+        "security": [{ "Bearer": [] }],
+        "responses": {
+          "200": {
+            "description": "Enrollment started",
+            "content": { "application/json": { "schema": { "type": "object", "properties": { "totpURI": { "type": "string" }, "backupCodes": { "type": "array", "items": { "type": "string" } } } } } }
+          }
+        }
+      }
+    },
+    "/api/auth/two-factor/verify": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Verify a TOTP code (complete 2FA sign-in or enrollment)",
+        "description": "During sign-in with 2FA enabled, call this with the code from the authenticator app to complete the login and obtain the session. Also used to confirm TOTP enrollment.",
+        "operationId": "betterAuthTwoFactorVerify",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["code"],
+                "properties": {
+                  "code": { "type": "string", "description": "6-digit authenticator code" }
+                }
+              },
+              "example": { "code": "123456" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified — session/full sign-in completed",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } }
+          },
+          "401": { "description": "Invalid or expired code" }
+        }
+      }
+    },
+    "/api/auth/forgot-password/email": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Request a password reset email (admin)",
+        "description": "Sends a password reset link/OTP to the account email. (SERVIO does not wire an email provider yet — the reset flow is for the future admin web.)",
+        "operationId": "betterAuthForgotPassword",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "type": "object", "required": ["email"], "properties": { "email": { "type": "string", "format": "email" } } }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Reset requested (if the email exists)" }
+        }
+      }
+    },
+    "/api/auth/reset-password": {
+      "post": {
+        "tags": ["Better Auth"],
+        "summary": "Reset the password with a token (admin)",
+        "description": "Completes the password reset with the token from the reset email and a new password.",
+        "operationId": "betterAuthResetPassword",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["newPassword", "token"],
+                "properties": {
+                  "newPassword": { "type": "string", "minLength": 8, "maxLength": 128, "format": "password" },
+                  "token": { "type": "string", "description": "Reset token from the email" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Password reset" },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "SessionResponse": {
+        "type": "object",
+        "properties": {
+          "token": { "type": "string", "nullable": true, "description": "Session token — use as `Authorization: Bearer <token>` (mobile)" },
+          "user": { "$ref": "#/components/schemas/User" },
+          "session": { "$ref": "#/components/schemas/Session" },
+          "twoFactor": { "type": "boolean", "description": "Present when 2FA is enabled and the sign-in needs the TOTP code", "example": false }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "userId": { "type": "string" },
+          "expiresAt": { "type": "string", "format": "date-time" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "userAgent": { "type": "string", "nullable": true },
+          "ipAddress": { "type": "string", "nullable": true }
+        }
+      },
+      "User": {
+        "type": "object",
+        "description": "SERVIO extra fields: `role` (customer|worker|admin, server-managed), `status` (active|blocked|deleted), `avatarUrl`, `language` (default en).",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string", "nullable": true },
+          "email": { "type": "string", "format": "email", "nullable": true },
+          "emailVerified": { "type": "boolean" },
+          "phoneNumber": { "type": "string", "nullable": true },
+          "phoneNumberVerified": { "type": "boolean" },
+          "role": { "type": "string", "enum": ["customer", "worker", "admin"] },
+          "status": { "type": "string", "enum": ["active", "blocked", "deleted"] },
+          "avatarUrl": { "type": "string", "nullable": true },
+          "language": { "type": "string", "default": "en" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string", "example": "RATE_LIMITED" },
+              "message": { "type": "string" },
+              "details": { "type": "array", "items": { "type": "object" } }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid input data (SERVIO code VALIDATION_ERROR)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorBody" } }
+        }
+      }
+    }
+  }
+}

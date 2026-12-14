@@ -1,0 +1,16 @@
+node_modules
+dist
+coverage
+.git
+.gitignore
+.insta
+.env
+.env.*
+!.env.example
+*.log
+.idea
+.vscode
+.agents
+.claude
+.codex
+.commandcode
